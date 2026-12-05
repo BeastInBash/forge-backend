@@ -42,8 +42,8 @@ export const createApplication = () => {
     app.get('/health', (req, res) => {
         res.send(`Server Listening on PORT ${env.PORT}`);
     });
-    // Runs one tiny query, so a scheduler pinging it every few minutes keeps Neon from
-    // suspending (its wake-up adds ~7 s to the next request)
+    // Runs one tiny query to check the database is reachable. A scheduler pinging it also keeps
+    // a free Supabase project from being paused for inactivity
     app.get(
         '/health/db',
         asyncHandler(async (_req, res) => {

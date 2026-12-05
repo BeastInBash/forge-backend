@@ -8,7 +8,15 @@ const envSchema = z.object({
         z.enum(['development', 'production', 'test']).default('development')
     ),
     PORT: z.coerce.number().default(3000),
+    // Supabase transaction pooler (port 6543): what the running server connects through
     DATABASE_URL: z.string(),
+    // Supabase session pooler or direct connection (port 5432); only the Prisma CLI uses it
+    // (prisma.config.ts), because migrations can't run through the transaction pooler
+    DIRECT_URL: z.string().optional(),
+    // PEM of Supabase's root CA (Dashboard > Database > SSL Configuration). pg verifies the
+    // server certificate, and Supabase's is not signed by a CA Node trusts, so without this the
+    // connection fails with "self-signed certificate in certificate chain". Literal "\n" allowed.
+    DATABASE_SSL_CA: z.string().optional(),
     BETTER_AUTH_SECRET: z.string(),
     BETTER_AUTH_URL: z.string(),
     // Comma-separated list of allowed frontend origins

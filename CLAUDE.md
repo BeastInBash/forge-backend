@@ -38,8 +38,11 @@ Express, `pg` and `dotenv` are deliberate choices here; don't swap them for `Bun
 
 - Schema: `prisma/schema.prisma`; generated client in `src/generated/prisma` (`bun run
 db:generate`). Prisma config is `prisma.config.ts`.
-- `DATABASE_URL` is a shared Neon database (it can take ~7 s to wake up). There is no shadow
-  database, so `prisma migrate dev` / `migrate diff --from-migrations` don't work. To add a
+- The database is Supabase Postgres. `DATABASE_URL` is the transaction pooler (port 6543) used by
+  the server; `DIRECT_URL` is the session pooler (port 5432) that `prisma.config.ts` gives the
+  Prisma CLI, because migrations can't run through the transaction pooler. `DATABASE_SSL_CA`
+  holds Supabase's root CA, which `src/lib/db.ts` passes to `pg` (it drops `sslmode` from the URL
+  then, since the URL would override the CA). There is no shadow database, so `prisma migrate dev` / `migrate diff --from-migrations` don't work. To add a
   migration: edit the schema, write the SQL with
   `bunx --bun prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --script`
   into `prisma/migrations/<timestamp>_<name>/migration.sql`, review it, then apply it with

@@ -37,7 +37,9 @@ Check it is up with `GET /health`.
 
 | Variable               | Required | Notes                                                                                                     |
 | ---------------------- | -------- | --------------------------------------------------------------------------------------------------------- |
-| `DATABASE_URL`         | yes      | Postgres connection string                                                                                |
+| `DATABASE_URL`         | yes      | Supabase transaction pooler URL (port 6543), used by the running server                                   |
+| `DIRECT_URL`           | no       | Supabase session pooler / direct URL (port 5432), used by the Prisma CLI for migrations                   |
+| `DATABASE_SSL_CA`      | no       | Supabase root CA (PEM) so `pg` can verify the server certificate. See "Database (Supabase)" below         |
 | `BETTER_AUTH_SECRET`   | yes      | `openssl rand -base64 32`                                                                                 |
 | `BETTER_AUTH_URL`      | yes      | Public URL of this server. Must be reachable from the phone when testing Google sign-in                   |
 | `PORT`                 | no       | Defaults to `3000`                                                                                        |
@@ -56,6 +58,24 @@ Check it is up with `GET /health`.
 | `EMAIL_FROM`           | no       | Sender, e.g. `Forge <no-reply@your-domain>` on a Resend-verified domain                                   |
 | `CRON_SECRET`          | no       | 16+ characters (`openssl rand -hex 32`). Scheduler sends it as a Bearer token; cron routes 503 without it |
 | `EXPO_ACCESS_TOKEN`    | no       | Only if "Enhanced Push Security" is on for the Expo project                                               |
+
+### Database (Supabase)
+
+In the Supabase dashboard, open **Connect** and copy two connection strings:
+
+- **Transaction pooler** (port 6543) → `DATABASE_URL`. Serverless functions open many short
+  connections, which this pooler is made for.
+- **Session pooler** (port 5432), or the direct connection if your network has IPv6 →
+  `DIRECT_URL`. `prisma migrate deploy` needs a session connection.
+
+`pg` verifies the server certificate, and Supabase's is signed by Supabase's own CA. Download it
+from **Database settings → SSL Configuration** and put its contents in `DATABASE_SSL_CA` (on one
+line with `\n` escapes is fine). Without it, either the connection fails with "self-signed
+certificate in certificate chain", or you have to add `?sslmode=no-verify` to `DATABASE_URL`,
+which encrypts but does not check the certificate.
+
+A free Supabase project pauses after a week without activity; pinging `GET /health/db` from a
+scheduler keeps it awake.
 
 Water reminders are sent by `GET /api/v1/cron/water-reminders`, which something has to call
 every 15 minutes with `Authorization: Bearer <CRON_SECRET>`. Vercel's Hobby plan runs crons only
@@ -160,8 +180,8 @@ workout_images/          Source images for the seed (git-ignored)
 `src/index.ts` (the app as a default export, no `listen()`) into `dist/index.js` for Vercel's Node
 runtime. Vercel's Express preset serves that file as a single function.
 
-1. Create a hosted Postgres (Neon, Supabase, …) and apply migrations from your machine:
-   `DATABASE_URL=<pooled url> bun run db:deploy`.
+1. Create a Supabase project and apply migrations from your machine with `DIRECT_URL` set to the
+   session pooler URL: `bun run db:deploy`.
 2. Import the repo in Vercel and add the environment variables above for Production and Preview.
    Set `NODE_ENV=production` and `BETTER_AUTH_URL=https://<project>.vercel.app`. `DATABASE_URL` is
    also needed at build time for `prisma generate`.
