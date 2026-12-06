@@ -212,10 +212,58 @@ model Meal_Item {
   /// Estimated nutrients per 100 g, keyed like NUTRIENTS in src/common/utils/nutrition.ts
   per100g    Json
   order      Int
+  /// The cached food whose values were used; null if it wasn't cached or was later deleted
+  foodId     String?
   meal       Meal    @relation(fields: [mealId], references: [id], onDelete: Cascade)
+  cachedFood Food?   @relation(fields: [foodId], references: [id], onDelete: SetNull)
 
   @@index([mealId])
+  @@index([foodId])
   @@map("meal_item")
+}
+
+/// A past AI answer for one food entry as the user typed it ("egg" → "2 boiled"), shared by all
+/// users, so the same entry is never sent to the AI twice. Bumping PROMPT_VERSION retires it.
+model Meal_Entry_Cache {
+  id            String   @id @default(uuid())
+  /// normalizeEntryText of what the user typed (src/common/utils/foodKey.ts)
+  food          String
+  amount        String
+  promptVersion Int
+  /// The validated AI item for this entry, without its `index`
+  estimate      Json
+  /// e.g. "gemini/gemini-3.5-flash-lite"
+  aiModel       String
+  /// Embedding of `food` (EMBEDDING_DIMENSIONS in src/lib/ai.ts), for matching similar names.
+  /// Null for entries reused from a similar one, so matches never chain. Read and written with
+  /// raw SQL, since Prisma has no vector type.
+  embedding     Unsupported("vector(768)")?
+  createdAt     DateTime @default(now())
+
+  @@unique([food, amount, promptVersion])
+  @@index([amount, promptVersion])
+  @@map("meal_entry_cache")
+}
+
+/// A food's nutrition per 100 g, saved the first time a meal with it is logged, so the same food
+/// always gets the same numbers instead of a fresh AI estimate.
+model Food {
+  id        String      @id @default(uuid())
+  /// Display name from the AI, e.g. "Chicken breast"
+  name      String
+  /// foodLookupKey(name, state), e.g. "chicken breast|cooked"
+  lookupKey String      @unique
+  /// "raw" | "cooked" | null
+  state     String?
+  /// Nutrients per 100 g, keyed like NUTRIENTS in src/common/utils/nutrition.ts
+  per100g   Json
+  /// "ai" until an admin checks it, then "verified"
+  source    String      @default("ai")
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+  mealItems Meal_Item[]
+
+  @@map("food")
 }
 
 /// One AI call a user made, counted by the per-user rate limit (src/common/utils/aiRateLimit.ts)

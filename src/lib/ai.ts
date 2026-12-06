@@ -42,10 +42,20 @@ export interface JsonResult<T> {
     latencyMs: number;
 }
 
+/** Length of every embedding `embedTexts` returns; must match the `vector(...)` columns. */
+export const EMBEDDING_DIMENSIONS = 768;
+
 /** What a provider adapter does: send the request, return the raw JSON text. */
 interface AiProvider {
     defaultModel?: string;
+    defaultEmbeddingModel: string;
     apiKey: string | undefined;
+    embed(args: {
+        apiKey: string;
+        model: string;
+        texts: string[];
+        timeoutMs: number;
+    }): Promise<number[][]>;
     generate(args: {
         apiKey: string;
         model: string;
@@ -85,7 +95,21 @@ const omitKeyword = (schema: unknown, key: string): unknown => {
 
 const gemini: AiProvider = {
     defaultModel: 'gemini-3.5-flash-lite',
+    defaultEmbeddingModel: 'gemini-embedding-001',
     apiKey: env.GEMINI_API_KEY,
+    async embed({ apiKey, model, texts, timeoutMs }) {
+        geminiClient ??= new GoogleGenAI({ apiKey });
+        const response = await geminiClient.models.embedContent({
+            model,
+            contents: texts,
+            config: {
+                taskType: 'SEMANTIC_SIMILARITY',
+                outputDimensionality: EMBEDDING_DIMENSIONS,
+                httpOptions: { timeout: timeoutMs }
+            }
+        });
+        return (response.embeddings ?? []).map((embedding) => embedding.values ?? []);
+    },
     async generate({
         apiKey,
         model,
@@ -135,7 +159,21 @@ const gemini: AiProvider = {
  * No `temperature`: OpenAI's reasoning models reject anything but the default.
  */
 const openai: AiProvider = {
+    defaultEmbeddingModel: 'text-embedding-3-small',
     apiKey: env.OPENAI_API_KEY,
+    async embed({ apiKey, model, texts, timeoutMs }) {
+        const res = await fetch('https://api.openai.com/v1/embeddings', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model, input: texts, dimensions: EMBEDDING_DIMENSIONS }),
+            signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (!res.ok) throw new Error(`OpenAI ${res.status}: ${(await res.text()).slice(0, 300)}`);
+        const body = (await res.json()) as { data?: { index: number; embedding: number[] }[] };
+        return (body.data ?? [])
+            .toSorted((a, b) => a.index - b.index)
+            .map((item) => item.embedding);
+    },
     async generate(args) {
         const res = await fetch('https://api.openai.com/v1/chat/completions', {
             method: 'POST',
@@ -245,4 +283,28 @@ export const generateJson = async <T>(request: JsonRequest<T>): Promise<JsonResu
         usage: { inputTokens: output.inputTokens, outputTokens: output.outputTokens },
         latencyMs
     };
+};
+
+/**
+ * One embedding (EMBEDDING_DIMENSIONS numbers) per text, in order, from the configured
+ * provider's embedding model. Throws if the provider isn't configured, fails, or returns
+ * something else; callers treat embeddings as optional and fall back to `generateJson`.
+ */
+export const embedTexts = async (texts: string[]): Promise<number[][]> => {
+    if (texts.length === 0) return [];
+    const provider = providers[env.AI_PROVIDER];
+    if (!provider.apiKey) throw new Error(`${env.AI_PROVIDER} API key is missing`);
+    const vectors = await provider.embed({
+        apiKey: provider.apiKey,
+        model: env.EMBEDDING_MODEL || provider.defaultEmbeddingModel,
+        texts,
+        timeoutMs: 5_000
+    });
+    if (
+        vectors.length !== texts.length ||
+        vectors.some((vector) => vector.length !== EMBEDDING_DIMENSIONS)
+    ) {
+        throw new Error('Embedding response had the wrong number or size of vectors');
+    }
+    return vectors;
 };

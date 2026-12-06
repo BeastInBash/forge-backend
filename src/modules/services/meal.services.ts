@@ -11,6 +11,7 @@ import {
     type Nutrients
 } from '../../common/utils/nutrition';
 import {
+    aiFoodSchema,
     aiMealPhotoSchema,
     aiMealSchema,
     type AiFood,
@@ -20,9 +21,11 @@ import {
     type MealDayQuery,
     type MealItems
 } from '../../common/zodSchema/mealSchema';
+import { foodLookupKey, normalizeEntryText } from '../../common/utils/foodKey';
 import { localDate, localDayRange } from '../../common/utils/water';
-import type { Prisma } from '../../generated/prisma/client';
-import { AiOutputError, generateJson, type AiImage } from '../../lib/ai';
+import { Prisma } from '../../generated/prisma/client';
+import { AiOutputError, embedTexts, generateJson, type AiImage } from '../../lib/ai';
+import { env } from '../../lib/env';
 
 /** Bump whenever SYSTEM_PROMPT changes, so a shift in numbers can be traced to it in logs. */
 export const PROMPT_VERSION = 1;
@@ -96,27 +99,19 @@ type EstimatedItem = {
     assumption: string | null;
     confidence: number;
     per100g: Nutrients;
+    /** The `food` row the per-100 g values came from, or null for a fresh AI estimate */
+    foodId: string | null;
 };
 
-/**
- * Sends the foods to the AI (retrying once if the answer fails our checks) and splits the
- * answer into recognised foods and entries that aren't food.
- */
-const estimateMeal = async (mealItem: MealItems) => {
-    const entries: Entry[] = Object.entries(mealItem).map(([food, amount], index) => ({
-        index,
-        food,
-        amount
-    }));
-
-    let estimates: Awaited<ReturnType<typeof requestEstimates>>;
+/** Asks the AI, retrying once if the answer fails our checks. */
+const requestEstimatesWithRetry = async (entries: Entry[]) => {
     try {
-        estimates = await requestEstimates(entries);
+        return await requestEstimates(entries);
     } catch (error) {
         if (!(error instanceof AiOutputError)) throw error;
         console.warn({ ai: 'retrying meal analysis', reason: error.message });
         try {
-            estimates = await requestEstimates(entries);
+            return await requestEstimates(entries);
         } catch (retryError) {
             if (!(retryError instanceof AiOutputError)) throw retryError;
             console.warn({ ai: 'meal analysis failed checks twice', reason: retryError.message });
@@ -126,20 +121,274 @@ const estimateMeal = async (mealItem: MealItems) => {
             );
         }
     }
+};
+
+/**
+ * Estimates every entry, taking entries typed before from `meal_entry_cache` and sending only
+ * the rest to the AI (not at all if every entry was cached). Then splits the answers into
+ * recognised foods and entries that aren't food.
+ */
+const estimateMeal = async (mealItem: MealItems) => {
+    const entries: Entry[] = Object.entries(mealItem).map(([food, amount], index) => ({
+        index,
+        food,
+        amount
+    }));
+
+    const cached = await findCachedEstimates(entries);
+    const exactHits = cached.size;
+    const notExact = entries.filter((entry) => !cached.has(entry.index));
+
+    const vectors = await embedEntryFoods(notExact);
+    const similar = await findSimilarEstimates(notExact, vectors);
+    for (const [index, hit] of similar) cached.set(index, hit);
+    // Remember reused answers under this exact text, so next time needs no embedding. Saved
+    // without a vector, so a later entry can't match this copy and drift one step further.
+    await saveEstimates(
+        notExact.flatMap((entry) => {
+            const hit = similar.get(entry.index);
+            return hit ? [{ entry, item: hit.item, aiModel: hit.aiModel, vector: null }] : [];
+        })
+    );
+
+    const missing = notExact.filter((entry) => !cached.has(entry.index));
+    const fresh = missing.length > 0 ? await requestEstimatesWithRetry(missing) : null;
+    if (fresh) {
+        await saveEstimates(
+            missing.map((entry, i) => ({
+                entry,
+                item: fresh.items[i]!,
+                aiModel: fresh.aiModel,
+                vector: vectors.get(entry.index) ?? null
+            }))
+        );
+    }
+
+    // oxlint-disable-next-line no-console -- one line per meal, to see how much the cache saves
+    console.info({
+        mealEntryCache: { exact: exactHits, similar: similar.size, misses: missing.length }
+    });
+
+    const freshByIndex = new Map(fresh?.items.map((item) => [item.index, item]));
+    const estimates = entries.map(
+        (entry) => cached.get(entry.index)?.item ?? (freshByIndex.get(entry.index) as AiFood)
+    );
+    const aiModel = fresh?.aiModel ?? [...cached.values()][0]!.aiModel;
 
     const items: EstimatedItem[] = [];
     const unrecognized: { food: string; amount: string }[] = [];
-    for (const [i, estimate] of estimates.items.entries()) {
+    for (const [i, estimate] of estimates.entries()) {
         const { food, amount } = entries[i]!;
         if (!estimate.isFood) {
             unrecognized.push({ food, amount });
             continue;
         }
         const { name, grams, state, assumption, confidence, per100g } = estimate;
-        items.push({ food, amount, name, grams, state, assumption, confidence, per100g });
+        items.push({
+            food,
+            amount,
+            name,
+            grams,
+            state,
+            assumption,
+            confidence,
+            per100g,
+            foodId: null
+        });
     }
     if (items.length === 0) throw new ApiError(422, 'None of the items look like food or drink');
-    return { items, unrecognized, aiModel: estimates.aiModel };
+    return { items: await applyFoodCache(items), unrecognized, aiModel };
+};
+
+/** Below this, an AI estimate is used for the meal but not cached for later ones. */
+const MIN_CACHE_CONFIDENCE = 0.6;
+
+// ─── Entry cache ────────────────────────────────────────────────────────────────────────────
+
+/** A cached estimate is re-checked on read, so one saved under an older schema reads as a miss. */
+const cachedEstimateSchema = aiFoodSchema.omit({ index: true });
+
+const entryKey = (entry: Entry) => ({
+    food: normalizeEntryText(entry.food),
+    amount: normalizeEntryText(entry.amount)
+});
+
+/** Past AI answers for entries typed like these (same food and amount), by entry index. */
+const findCachedEstimates = async (entries: Entry[]) => {
+    const rows = await prisma.meal_Entry_Cache.findMany({
+        where: { promptVersion: PROMPT_VERSION, OR: entries.map(entryKey) }
+    });
+    // Normalized text has no newlines, so "\n" can't make two keys collide
+    const byKey = new Map(rows.map((row) => [`${row.food}\n${row.amount}`, row]));
+
+    const found = new Map<number, { item: AiFood; aiModel: string }>();
+    for (const entry of entries) {
+        const { food, amount } = entryKey(entry);
+        const row = byKey.get(`${food}\n${amount}`);
+        const parsed = row && cachedEstimateSchema.safeParse(row.estimate);
+        if (row && parsed?.success) {
+            found.set(entry.index, {
+                item: { ...parsed.data, index: entry.index },
+                aiModel: row.aiModel
+            });
+        }
+    }
+    return found;
+};
+
+type EstimateToSave = { entry: Entry; item: AiFood; aiModel: string; vector: number[] | null };
+
+/**
+ * Caches the confident answers, with the food's embedding where given. Only a speed-up, so a
+ * failed write is logged rather than failing the meal.
+ */
+const saveEstimates = async (rows: EstimateToSave[]) => {
+    const toSave = rows
+        .filter(({ item }) => item.isFood && item.confidence >= MIN_CACHE_CONFIDENCE)
+        .map((row) => ({ row, key: entryKey(row.entry) }));
+    if (toSave.length === 0) return;
+    try {
+        await prisma.meal_Entry_Cache.createMany({
+            data: toSave.map(({ key, row: { item, aiModel } }) => {
+                const { index: _index, ...estimate } = item;
+                return {
+                    food: key.food,
+                    amount: key.amount,
+                    promptVersion: PROMPT_VERSION,
+                    estimate,
+                    aiModel
+                };
+            }),
+            skipDuplicates: true
+        });
+        const withVectors = toSave.filter(({ row }) => row.vector);
+        if (withVectors.length === 0) return;
+        // Prisma has no vector type, so the embeddings go in with one raw UPDATE
+        await prisma.$executeRaw`
+            UPDATE "meal_entry_cache" AS c SET "embedding" = v.embedding::vector
+            FROM (VALUES ${Prisma.join(
+                withVectors.map(
+                    ({ key, row }) =>
+                        Prisma.sql`(${key.food}, ${key.amount}, ${toVectorLiteral(row.vector!)})`
+                )
+            )}) AS v(food, amount, embedding)
+            WHERE c."food" = v.food AND c."amount" = v.amount
+              AND c."promptVersion" = ${PROMPT_VERSION} AND c."embedding" IS NULL`;
+    } catch (error) {
+        console.error({ mealEntryCache: 'save failed', error });
+    }
+};
+
+// ─── Similar entries (embeddings) ───────────────────────────────────────────────────────────
+
+/** pgvector's text format: "[0.1,0.2,...]" */
+const toVectorLiteral = (vector: number[]) => `[${vector.join(',')}]`;
+
+/**
+ * Embeddings of the entries' normalized food names, by entry index. Empty when similar matching
+ * is off or the embedding call fails: the entries then just go to the AI.
+ */
+const embedEntryFoods = async (entries: Entry[]): Promise<Map<number, number[]>> => {
+    if (entries.length === 0 || env.SIMILAR_ENTRY_MIN_SIMILARITY >= 1) return new Map();
+    try {
+        const vectors = await embedTexts(entries.map((entry) => entryKey(entry).food));
+        return new Map(entries.map((entry, i) => [entry.index, vectors[i]!]));
+    } catch (error) {
+        console.warn({
+            mealEntryCache: 'embedding failed',
+            reason: error instanceof Error ? error.message : error
+        });
+        return new Map();
+    }
+};
+
+/**
+ * For each entry, the closest cached food with the exact same amount, if it is at least
+ * SIMILAR_ENTRY_MIN_SIMILARITY alike ("hard boiled egg" → "boiled egg", "2"). Only a different
+ * name is matched this way; the amount must be identical so portions are never mixed up.
+ */
+const findSimilarEstimates = async (entries: Entry[], vectors: Map<number, number[]>) => {
+    const found = new Map<number, { item: AiFood; aiModel: string }>();
+    const matches = await Promise.all(
+        entries.map(async (entry) => {
+            const vector = vectors.get(entry.index);
+            if (!vector) return null;
+            const literal = toVectorLiteral(vector);
+            const [row] = await prisma.$queryRaw<
+                { food: string; estimate: Prisma.JsonValue; aiModel: string; similarity: number }[]
+            >`
+                SELECT "food", "estimate", "aiModel",
+                       1 - ("embedding" <=> ${literal}::vector) AS similarity
+                FROM "meal_entry_cache"
+                WHERE "amount" = ${entryKey(entry).amount}
+                  AND "promptVersion" = ${PROMPT_VERSION}
+                  AND "embedding" IS NOT NULL
+                ORDER BY "embedding" <=> ${literal}::vector
+                LIMIT 1`;
+            return row ? { entry, row } : null;
+        })
+    );
+    for (const match of matches) {
+        if (!match || match.row.similarity < env.SIMILAR_ENTRY_MIN_SIMILARITY) continue;
+        const parsed = cachedEstimateSchema.safeParse(match.row.estimate);
+        if (!parsed.success) continue;
+        found.set(match.entry.index, {
+            item: { ...parsed.data, index: match.entry.index },
+            aiModel: match.row.aiModel
+        });
+        // oxlint-disable-next-line no-console -- every reuse, so the threshold can be tuned
+        console.info({
+            mealEntryCache: 'similar match',
+            similarity: Number(match.row.similarity.toFixed(4)),
+            // Meal text stays out of production logs (MEAL_LOGGING.md §10)
+            ...(env.NODE_ENV !== 'production' && {
+                typed: entryKey(match.entry).food,
+                matched: match.row.food
+            })
+        });
+    }
+    return found;
+};
+
+// ─── Food cache ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Swaps the AI's per-100 g values for the stored ones wherever the food is already in the
+ * `food` table, so the same food always gets the same numbers. The AI's weight is kept.
+ */
+const applyFoodCache = async (items: EstimatedItem[]): Promise<EstimatedItem[]> => {
+    const keys = [...new Set(items.map((item) => foodLookupKey(item.name, item.state)))];
+    const foods = await prisma.food.findMany({ where: { lookupKey: { in: keys } } });
+    const byKey = new Map(foods.map((food) => [food.lookupKey, food]));
+    return items.map((item) => {
+        const cached = byKey.get(foodLookupKey(item.name, item.state));
+        return cached ? { ...item, per100g: readPer100g(cached.per100g), foodId: cached.id } : item;
+    });
+};
+
+/**
+ * Saves each confident food that isn't cached yet, then links the items to their `food` rows.
+ * If another request saved the same food first, its values win, so both meals agree.
+ */
+const saveNewFoods = async (items: EstimatedItem[]): Promise<EstimatedItem[]> => {
+    const newFoods = new Map<string, EstimatedItem>();
+    for (const item of items) {
+        if (item.foodId || item.confidence < MIN_CACHE_CONFIDENCE) continue;
+        const key = foodLookupKey(item.name, item.state);
+        if (!newFoods.has(key)) newFoods.set(key, item);
+    }
+    if (newFoods.size === 0) return items;
+
+    await prisma.food.createMany({
+        data: [...newFoods].map(([lookupKey, { name, state, per100g }]) => ({
+            name,
+            lookupKey,
+            state,
+            per100g
+        })),
+        skipDuplicates: true
+    });
+    return applyFoodCache(items);
 };
 
 /**
@@ -149,7 +398,7 @@ const estimateMeal = async (mealItem: MealItems) => {
 const toMealReport = (items: EstimatedItem[]) => {
     const scaled = items.map((item) => scaleNutrients(item.per100g, item.grams));
     return {
-        items: items.map(({ per100g: _per100g, grams, ...item }, i) => ({
+        items: items.map(({ per100g: _per100g, foodId: _foodId, grams, ...item }, i) => ({
             ...item,
             grams: Math.round(grams),
             nutrition: toNutritionReport(scaled[i]!)
@@ -263,16 +512,20 @@ const readPer100g = (json: Prisma.JsonValue): Nutrients => {
 };
 
 const toEstimatedItems = (meal: StoredMeal): EstimatedItem[] =>
-    meal.items.map(({ food, amount, name, grams, state, assumption, confidence, per100g }) => ({
-        food,
-        amount,
-        name,
-        grams,
-        state,
-        assumption,
-        confidence,
-        per100g: readPer100g(per100g)
-    }));
+    meal.items.map(
+        ({ food, amount, name, grams, state, assumption, confidence, per100g, foodId }) => ({
+            food,
+            amount,
+            name,
+            grams,
+            state,
+            assumption,
+            confidence,
+            // The snapshot saved with the meal, so correcting a food later doesn't change history
+            per100g: readPer100g(per100g),
+            foodId
+        })
+    );
 
 const toMealDetail = (meal: StoredMeal) => ({
     id: meal.id,
@@ -283,7 +536,9 @@ const toMealDetail = (meal: StoredMeal) => ({
 
 /** Analyses a meal and saves it. Entries that aren't food are returned but not saved. */
 export const createMealService = async (body: CreateMealBody, userId: string) => {
-    const { items, unrecognized, aiModel } = await estimateMeal(body.mealItem);
+    const estimated = await estimateMeal(body.mealItem);
+    const { unrecognized, aiModel } = estimated;
+    const items = await saveNewFoods(estimated.items);
     const meal = await prisma.meal.create({
         data: {
             mealTime: body.mealTime,

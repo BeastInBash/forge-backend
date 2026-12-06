@@ -42,6 +42,12 @@ const envSchema = z.object({
     // Optional so the server boots without them; AI routes return 503 until the active one is set
     GEMINI_API_KEY: z.string().optional(),
     OPENAI_API_KEY: z.string().optional(),
+    // Embedding model ID; empty uses the provider's default in src/lib/ai.ts. Changing it makes
+    // stored embeddings incomparable, so only change it together with clearing them.
+    EMBEDDING_MODEL: z.string().optional(),
+    // How similar (cosine, 0–1) a new food must be to a cached one, with the exact same amount,
+    // to reuse its estimate without asking the AI. 1 turns similar matching off.
+    SIMILAR_ENTRY_MIN_SIMILARITY: z.coerce.number().min(0).max(1).default(0.95),
     // Per-user AI calls allowed in a rolling hour and day (meal analyse + meal log share them)
     AI_LIMIT_PER_HOUR: z.coerce.number().int().positive().default(20),
     AI_LIMIT_PER_DAY: z.coerce.number().int().positive().default(60),

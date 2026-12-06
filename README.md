@@ -35,29 +35,31 @@ Check it is up with `GET /health`.
 
 `src/lib/env.ts` validates these on startup and refuses to boot if a required one is missing.
 
-| Variable               | Required | Notes                                                                                                     |
-| ---------------------- | -------- | --------------------------------------------------------------------------------------------------------- |
-| `DATABASE_URL`         | yes      | Supabase transaction pooler URL (port 6543), used by the running server                                   |
-| `DIRECT_URL`           | no       | Supabase session pooler / direct URL (port 5432), used by the Prisma CLI for migrations                   |
-| `DATABASE_SSL_CA`      | no       | Supabase root CA (PEM) so `pg` can verify the server certificate. See "Database (Supabase)" below         |
-| `BETTER_AUTH_SECRET`   | yes      | `openssl rand -base64 32`                                                                                 |
-| `BETTER_AUTH_URL`      | yes      | Public URL of this server. Must be reachable from the phone when testing Google sign-in                   |
-| `PORT`                 | no       | Defaults to `3000`                                                                                        |
-| `NODE_ENV`             | no       | `development` (default), `production` or `test`. `production` disables `/docs`                            |
-| `CORS_ORIGIN`          | no       | Comma-separated browser origins, e.g. `http://localhost:8081` for Expo web. Native apps skip CORS         |
-| `GOOGLE_CLIENT_ID`     | no       | Google sign-in is enabled only when both Google variables are set                                         |
-| `GOOGLE_CLIENT_SECRET` | no       |                                                                                                           |
-| `CLOUDINARY_URL`       | no       | `cloudinary://<api_key>:<api_secret>@<cloud_name>`. Needed for image uploads and the seed                 |
-| `AI_PROVIDER`          | no       | `gemini` (default) or `openai`: which provider `src/lib/ai.ts` calls                                      |
-| `AI_MODEL`             | no       | Pinned model ID; defaults to `gemini-3.5-flash-lite` for Gemini, required for OpenAI                      |
-| `GEMINI_API_KEY`       | no       | Needed for `POST /api/v1/meals/analyze` when the provider is Gemini (503 without it)                      |
-| `OPENAI_API_KEY`       | no       | Needed when `AI_PROVIDER=openai`                                                                          |
-| `AI_LIMIT_PER_HOUR`    | no       | AI meal calls per user in a rolling hour (default 20); over it the meal routes answer 429                 |
-| `AI_LIMIT_PER_DAY`     | no       | AI meal calls per user in a rolling 24 hours (default 60)                                                 |
-| `RESEND_API_KEY`       | no       | Sends password-reset codes. Without it no email goes out (the failure is logged)                          |
-| `EMAIL_FROM`           | no       | Sender, e.g. `Forge <no-reply@your-domain>` on a Resend-verified domain                                   |
-| `CRON_SECRET`          | no       | 16+ characters (`openssl rand -hex 32`). Scheduler sends it as a Bearer token; cron routes 503 without it |
-| `EXPO_ACCESS_TOKEN`    | no       | Only if "Enhanced Push Security" is on for the Expo project                                               |
+| Variable                       | Required | Notes                                                                                                     |
+| ------------------------------ | -------- | --------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`                 | yes      | Supabase transaction pooler URL (port 6543), used by the running server                                   |
+| `DIRECT_URL`                   | no       | Supabase session pooler / direct URL (port 5432), used by the Prisma CLI for migrations                   |
+| `DATABASE_SSL_CA`              | no       | Supabase root CA (PEM) so `pg` can verify the server certificate. See "Database (Supabase)" below         |
+| `BETTER_AUTH_SECRET`           | yes      | `openssl rand -base64 32`                                                                                 |
+| `BETTER_AUTH_URL`              | yes      | Public URL of this server. Must be reachable from the phone when testing Google sign-in                   |
+| `PORT`                         | no       | Defaults to `3000`                                                                                        |
+| `NODE_ENV`                     | no       | `development` (default), `production` or `test`. `production` disables `/docs`                            |
+| `CORS_ORIGIN`                  | no       | Comma-separated browser origins, e.g. `http://localhost:8081` for Expo web. Native apps skip CORS         |
+| `GOOGLE_CLIENT_ID`             | no       | Google sign-in is enabled only when both Google variables are set                                         |
+| `GOOGLE_CLIENT_SECRET`         | no       |                                                                                                           |
+| `CLOUDINARY_URL`               | no       | `cloudinary://<api_key>:<api_secret>@<cloud_name>`. Needed for image uploads and the seed                 |
+| `AI_PROVIDER`                  | no       | `gemini` (default) or `openai`: which provider `src/lib/ai.ts` calls                                      |
+| `AI_MODEL`                     | no       | Pinned model ID; defaults to `gemini-3.5-flash-lite` for Gemini, required for OpenAI                      |
+| `GEMINI_API_KEY`               | no       | Needed for `POST /api/v1/meals/analyze` when the provider is Gemini (503 without it)                      |
+| `OPENAI_API_KEY`               | no       | Needed when `AI_PROVIDER=openai`                                                                          |
+| `AI_LIMIT_PER_HOUR`            | no       | AI meal calls per user in a rolling hour (default 20); over it the meal routes answer 429                 |
+| `AI_LIMIT_PER_DAY`             | no       | AI meal calls per user in a rolling 24 hours (default 60)                                                 |
+| `EMBEDDING_MODEL`              | no       | Embedding model for similar-food matching; empty uses the provider default (`gemini-embedding-001`)       |
+| `SIMILAR_ENTRY_MIN_SIMILARITY` | no       | 0–1; how alike a new food must be to a cached one (same amount) to skip the AI (default 0.95; 1 = off)    |
+| `RESEND_API_KEY`               | no       | Sends password-reset codes. Without it no email goes out (the failure is logged)                          |
+| `EMAIL_FROM`                   | no       | Sender, e.g. `Forge <no-reply@your-domain>` on a Resend-verified domain                                   |
+| `CRON_SECRET`                  | no       | 16+ characters (`openssl rand -hex 32`). Scheduler sends it as a Bearer token; cron routes 503 without it |
+| `EXPO_ACCESS_TOKEN`            | no       | Only if "Enhanced Push Security" is on for the Expo project                                               |
 
 ### Database (Supabase)
 

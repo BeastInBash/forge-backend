@@ -40,3 +40,4 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 # exercise images; uploaded to Cloudinary by `bun run db:seed:exercises`
 /workout_images/*
 !/workout_images/.gitkeep
+prod-ca-2021.crt
